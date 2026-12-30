@@ -1,120 +1,97 @@
-name: 💻 PC Virtual com Login (GitHub Actions)
+#Requires -RunAsAdministrator
+<#
+  PC gamer remoto para Free Fire: Sunshine + Moonlight + Tailscale (login manual).
+  Rode em um Windows 10/11 seu (de casa ou alugado com placa de video).
+  Em PC alugado, o Sunshine precisa de uma tela (real ou virtual) ativa:
+  fechar a sessao do Windows App (RDP) pode derrubar a imagem.
+#>
+$ErrorActionPreference = "Stop"
+$redeTailscale = "100.64.0.0/10"
+$usuario = 'felipe12345'
+$senha = 'MinhaSenha123!'
 
-on:
-  workflow_dispatch: # Permite rodar manualmente na aba Actions
-  push:
-    branches: [ "main", "master" ]
+function Passo($texto) { Write-Host "`n==> $texto" -ForegroundColor Cyan }
 
-jobs:
-  executar-pc-virtual:
-    runs-on: ubuntu-latest
+function Instalar($id) {
+    winget list --id $id -e --accept-source-agreements | Out-Null
+    if ($LASTEXITCODE -eq 0) { Write-Host "$id ja esta instalado."; return }
+    winget install --id $id -e --source winget --accept-source-agreements --accept-package-agreements
+    if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar $id (codigo $LASTEXITCODE)." }
+}
 
-    steps:
-      - name: Configurar ambiente Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
+function Liberar($nome, $protocolo, $portas) {
+    $regra = "PCGamer $nome $protocolo"
+    Remove-NetFirewallRule -DisplayName $regra -ErrorAction SilentlyContinue
+    New-NetFirewallRule -DisplayName $regra -Direction Inbound -Action Allow `
+        -Protocol $protocolo -LocalPort $portas -RemoteAddress $redeTailscale | Out-Null
+}
 
-      - name: Instalar dependência PyYAML
-        run: pip install pyyaml
+Passo "Verificando o PC"
+if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+    throw "winget nao encontrado. Instale o 'Instalador de Aplicativo' pela Microsoft Store."
+}
+$virtualizacao = (Get-CimInstance Win32_ComputerSystem).HypervisorPresent -or
+    (Get-CimInstance Win32_Processor | Select-Object -First 1).VirtualizationFirmwareEnabled
+if (-not $virtualizacao) {
+    Write-Warning "Virtualizacao desligada. Ative VT-x ou SVM na BIOS antes de usar o emulador."
+}
+Get-CimInstance Win32_VideoController | ForEach-Object { Write-Host "Placa de video: $($_.Name)" }
 
-      - name: Executar o PC Virtual com Autenticação
-        run: |
-          python3 - << 'EOF'
-          import yaml
+Passo "Instalando Tailscale e Sunshine"
+Instalar "Tailscale.Tailscale"
+Instalar "LizardByte.Sunshine"
 
-          # Configuração YAML contendo as credenciais de acesso
-          config_yaml = """
-          maquina_virtual:
-            nome: "PC-Seguro-GitHub"
-            versao: "1.0"
-            autenticacao:
-              usuario: "felipe12345"
-              senha: "MinhaSenha123!"
-            configuracao:
-              tamanho_memoria: 256
-              registradores_iniciais:
-                pc: 0
-                acc: 0
-            programa:
-              - instrucao: "LOAD"
-                operando: 15
-              - instrucao: "ADD"
-                operando: 25
-              - instrucao: "PRINT"
-              - instrucao: "HALT"
-          """
+Passo "Criando o usuario $usuario"
+$senhaSegura = ConvertTo-SecureString $senha -AsPlainText -Force
+if (Get-LocalUser -Name $usuario -ErrorAction SilentlyContinue) {
+    Set-LocalUser -Name $usuario -Password $senhaSegura
+} else {
+    New-LocalUser -Name $usuario -Password $senhaSegura -PasswordNeverExpires | Out-Null
+}
+# Grupo Administradores pelo SID, que vale em Windows de qualquer idioma
+Add-LocalGroupMember -SID "S-1-5-32-544" -Member $usuario -ErrorAction SilentlyContinue
 
-          class YAMLVirtualPC:
-              def __init__(self, config_data):
-                  self.config = yaml.safe_load(config_data)
-                  vm_meta = self.config['maquina_virtual']
-                  self.nome = vm_meta['nome']
-                  
-                  # Pega as credenciais definidas no YAML
-                  auth = vm_meta.get('autenticacao', {})
-                  self.user_esperado = auth.get('usuario')
-                  self.senha_esperada = auth.get('senha')
+Passo "Definindo o login do Sunshine"
+$sunshine = "$env:ProgramFiles\Sunshine\sunshine.exe"
+if (-not (Test-Path $sunshine)) { throw "Sunshine nao encontrado em $sunshine" }
+& $sunshine --creds $usuario $senha
+if ($LASTEXITCODE -ne 0) { throw "Nao foi possivel definir o login do Sunshine." }
+Restart-Service SunshineService -ErrorAction SilentlyContinue
 
-              def autenticar(self, usuario_informado, senha_informada):
-                  print(f"--- Tentativa de Login no {self.nome} ---")
-                  if usuario_informado == self.user_esperado and senha_informada == self.senha_esperada:
-                      print(f"✅ Acesso concedido! Bem-vindo, {usuario_informado}.\n")
-                      return True
-                  else:
-                      print("❌ Erro: Credenciais inválidas. Acesso negado.")
-                      return False
+Passo "Tailscale: login manual (abra o link que aparecer e entre na sua conta)"
+$ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+if (-not (Test-Path $ts)) { throw "Tailscale nao encontrado em $ts" }
+Start-Service Tailscale -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 5
+& $ts up --unattended
+if ($LASTEXITCODE -ne 0) { throw "O Tailscale nao conectou. Veja a mensagem acima." }
 
-              def run_program(self):
-                  vm_cfg = self.config['maquina_virtual']['configuracao']
-                  memory = [0] * vm_cfg['tamanho_memoria']
-                  pc = vm_cfg['registradores_iniciais']['pc']
-                  acc = vm_cfg['registradores_iniciais']['acc']
-                  
-                  # Build do programa na memória
-                  program_def = self.config['maquina_virtual']['programa']
-                  opcode_map = {"LOAD": 1, "ADD": 2, "PRINT": 3, "HALT": 4}
-                  
-                  index = 0
-                  for item in program_def:
-                      inst = item['instrucao']
-                      op = item.get('operando')
-                      if inst in opcode_map:
-                        memory[index] = opcode_map[inst]
-                        index += 1
-                        if op is not None:
-                            memory[index] = op
-                            index += 1
+Passo "Liberando as portas para a rede Tailscale"
+Liberar "Sunshine" "TCP" @("47984", "47989", "48010")
+Liberar "Sunshine" "UDP" @("47998-48000")
 
-                  # Ciclo de Execução
-                  running = True
-                  print(f"--- Iniciando Execução do Sistema ---")
-                  while running and pc < len(memory):
-                      opcode = memory[pc]
-                      
-                      if opcode == 1:
-                          pc += 1
-                          acc = memory[pc]
-                      elif opcode == 2:
-                          pc += 1
-                          acc += memory[pc]
-                      elif opcode == 3:
-                          print(f"[Saída da Tela]: {acc}")
-                      elif opcode == 4:
-                          running = False
-                          print(f"--- {self.nome} Desligado com Sucesso ---")
-                      
-                      pc += 1
+Passo "Area de Trabalho Remota (para o Windows App)"
+$edicao = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion").EditionID
+if ($edicao -like "Core*") {
+    Write-Warning "Windows Home nao aceita conexao do Windows App. O Moonlight funciona normalmente."
+} else {
+    Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" -Name fDenyTSConnections -Value 0
+    Liberar "RDP" "TCP" @("3389")
+}
 
-          if __name__ == "__main__":
-              computador = YAMLVirtualPC(config_yaml)
-              
-              # Simulando a entrada das credenciais solicitadas
-              usuario_digitado = "felipe12345"
-              senha_digitada = "MinhaSenha123!"
-              
-              # Executa a autenticação antes de rodar o programa
-              if computador.autenticar(usuario_digitado, senha_digitada):
-                  computador.run_program()
-          EOF
-          
+Passo "Ajustes para jogo"
+powercfg /setactive SCHEME_MIN
+powercfg /change standby-timeout-ac 0
+powercfg /change hibernate-timeout-ac 0
+$gameBar = "HKCU:\Software\Microsoft\GameBar"
+if (-not (Test-Path $gameBar)) { New-Item $gameBar -Force | Out-Null }
+Set-ItemProperty $gameBar -Name AutoGameModeEnabled -Value 1 -Type DWord
+
+Passo "Pronto"
+Write-Host "IP deste PC no Tailscale:" -ForegroundColor Green
+& $ts ip -4
+Write-Host "1. Entre em https://localhost:47990 com o usuario $usuario e a sua senha."
+Write-Host "2. Instale o BlueStacks pelo site que vai abrir e baixe o Free Fire nele."
+Write-Host "3. No celular: Tailscale (mesma conta) e Moonlight. Adicione o IP acima e digite o PIN no Sunshine."
+Start-Process "https://localhost:47990"
+Start-Process "https://www.bluestacks.com"
